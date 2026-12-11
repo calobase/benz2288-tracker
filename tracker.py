@@ -232,6 +232,7 @@ MODEL_GROUPS = [
 # ══════════════════════════════════════════════════════
 
 SITE_ROOT = "https://www.benz2288.com.tw"
+FALLBACK_GIF = "http://www.benz2288.com.tw/benz2288.com.tw/web/0428.gif"
 HEADERS   = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 
@@ -267,13 +268,21 @@ def find_latest_gif():
                 url  = href if href.startswith("http") else SITE_ROOT + "/" + href.lstrip("/")
                 print(f"✅ 從首頁找到報價表：{url}")
                 return url, date.today()
+            print(f"⚠️  首頁沒有報價表連結（第 {attempt} 次）")
         except Exception as e:
             last_err = e
             print(f"⚠️  首頁解析失敗（第 {attempt} 次）：{e}")
-            if attempt < 5:
-                print(f"   60 秒後重試...")
-                time.sleep(60)
+        if attempt < 5:
+            print(f"   60 秒後重試...")
+            time.sleep(60)
 
+    try:
+        r = requests.head(FALLBACK_GIF, headers=HEADERS, timeout=15)
+        if r.ok:
+            print(f"✅ 改用固定網址：{FALLBACK_GIF}")
+            return FALLBACK_GIF, date.today()
+    except Exception as e:
+        print(f"⚠️  固定網址也失敗：{e}")
     return None, None
 
 
@@ -630,7 +639,7 @@ def main():
 
     url, gif_date = find_latest_gif()
     if not url:
-        raise RuntimeError("重試 3 次仍無法取得 GIF，網路可能異常或店家暫時下架報價表")
+        raise RuntimeError("重試 5 次及固定網址都無法取得 GIF，網路可能異常或店家暫時下架報價表")
 
     if dry_run:
         print("ℹ️  Dry-run 模式，不執行 OCR 及寫入")
