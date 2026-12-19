@@ -3,10 +3,36 @@ name: Daily Price Tracker
 on:
   schedule:
     - cron: '0 3 * * *'  # 每天 UTC 03:00 = 台灣時間 11:00
+    - cron: '23 9 * * *' # 備用：台灣時間 17:23，當天已有資料就跳過
   workflow_dispatch:       # 允許手動觸發
 
+concurrency:
+  group: daily-tracker     # 主排程延遲時，避免和備用排程同時執行
+
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      needed: ${{ steps.today.outputs.needed }}
+    steps:
+      - name: Check whether today's prices already exist
+        id: today
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          needed=true
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] &&
+             gh api "repos/$GITHUB_REPOSITORY/contents/prices.json" -H "Accept: application/vnd.github.raw" |
+             jq -e --arg d "$(date +%Y-%m-%d)" 'has($d)' > /dev/null; then
+            needed=false
+          fi
+          echo "needed=$needed" | tee -a "$GITHUB_OUTPUT"
+
   track:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -14,6 +40,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          ref: master
 
       - name: Install Tesseract OCR
         run: sudo apt-get install -y tesseract-ocr
