@@ -23,11 +23,10 @@ from pathlib import Path
 from html.parser import HTMLParser
 
 import requests
-from PIL import Image, ImageEnhance, ImageDraw, ImageFilter
-import numpy as np
+from PIL import Image, ImageDraw
 
 try:
-    import pytesseract
+    from price_table import extract_prices, parse_price_table, unread_sections
 except ImportError:
     print("❌ 缺少套件：請先執行  pip install -r requirements.txt")
     sys.exit(1)
@@ -57,152 +56,9 @@ def _load_app_password() -> str:
 
 GMAIL_APP_PASSWORD = _load_app_password()
 
-# Tesseract 安裝路徑（Windows 用絕對路徑，Linux 用 PATH）
-import platform as _platform
-TESSERACT_CMD = (r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-                 if _platform.system() == "Windows" else "tesseract")
-
 BASE_DIR       = Path(__file__).parent
 PRICES_JSON    = BASE_DIR / "prices.json"
 DASHBOARD_HTML = BASE_DIR / "index.html"
-
-# ══════════════════════════════════════════════════════
-#  📐 版面解析：依格線切列，讀「區段標題 / 容量 / 顏色字 / 價格」
-#  店家常重排顏色分組，所以不用固定座標，而是逐列讀標籤配對價格
-# ══════════════════════════════════════════════════════
-
-COLORS = ["紅", "銀", "黑", "藍"]
-SECTION_MODELS = [            # 先比對較長的名稱
-    (re.compile(r"18\s*PRO\s*MAX"), "iPhone 18 Pro Max"),
-    (re.compile(r"18\s*PRO"),       "iPhone 18 Pro"),
-]
-TRACK_CAPACITY = "256"
-MODEL_NAMES = [f"{m} 256G {c}" for m in ("iPhone 18 Pro", "iPhone 18 Pro Max") for c in COLORS]
-PRICE_RANGE = (20000, 150000)
-
-LEFT_COL  = (5, 265)     # 區段標題（合併儲存格）
-LABEL_COL = (280, 860)   # 規格 / 顏色標籤
-CAP_X     = (326, 395)   # 容量文字（256G / 512G / 1TB）
-COLOR_X0  = 395          # 顏色字起點
-PRICE_X   = (870, 975)   # 現金價
-
-COLOR_GLYPHS_JSON = BASE_DIR / "color_glyphs.json"
-
-
-def _groups(idx) -> list:
-    """把遞增整數序列切成連續區段 [(start, end_inclusive), ...]"""
-    out = []
-    for i in idx:
-        if out and i == out[-1][1] + 1:
-            out[-1][1] = i
-        else:
-            out.append([i, i])
-    return [tuple(g) for g in out]
-
-
-def _load_glyphs() -> dict:
-    raw = json.loads(COLOR_GLYPHS_JSON.read_text(encoding="utf-8"))
-    return {k: np.array([[c == "#" for c in row] for row in v]) for k, v in raw.items()}
-
-
-def _classify_color(glyph, templates) -> tuple:
-    best = (None, 0.0)
-    for name, t in templates.items():
-        g = Image.fromarray(glyph.astype("uint8") * 255).resize((t.shape[1], t.shape[0]))
-        score = float(((np.asarray(g) > 127) == t).mean())
-        if score > best[1]:
-            best = (name, score)
-    return best
-
-
-def _ocr_band_price(img: Image.Image, y1: int, y2: int) -> int | None:
-    """灰字（缺貨）與紅字都要讀得到：放大 + 高斯模糊 + 相對背景門檻，多組參數投票"""
-    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
-    crop = img.convert("L").crop((PRICE_X[0], y1 + 2, PRICE_X[1], y2 - 1))
-    crop = crop.resize((crop.width * 4, crop.height * 4), Image.BICUBIC)
-    votes = []
-    for blur, off in ((4, 6), (4, 10), (3, 10)):
-        a = np.asarray(crop.filter(ImageFilter.GaussianBlur(blur)), dtype=float)
-        b = Image.fromarray(np.where(a < np.median(a) - off, 0, 255).astype("uint8"))
-        text = pytesseract.image_to_string(
-            b, config="--psm 7 -c tessedit_char_whitelist=$0123456789,")
-        m = re.search(r"(\d[\d,]{3,})", text)
-        if m:
-            v = int(m.group(1).replace(",", ""))
-            if PRICE_RANGE[0] <= v <= PRICE_RANGE[1]:
-                votes.append(v)
-    return max(set(votes), key=votes.count) if votes else None
-
-
-def _ocr_text(img: Image.Image, box: tuple, whitelist: str, psm: int) -> str:
-    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
-    a = np.asarray(img.crop(box)).astype(int)
-    b = Image.fromarray(np.where(a.min(axis=2) < 180, 0, 255).astype("uint8"))
-    b = b.resize((b.width * 3, b.height * 3), Image.LANCZOS)
-    return pytesseract.image_to_string(
-        b, config=f"--psm {psm} -c tessedit_char_whitelist={whitelist}").upper()
-
-
-def parse_price_table(img: Image.Image) -> list:
-    """回傳每一列 {section, capacity, colors, price, y}"""
-    a = np.asarray(img).astype(int)
-    H = a.shape[0]
-    dark = a.sum(axis=2) < 200
-    not_bg = a.min(axis=2) < 200
-    blue = (a[:, :, 0] <= 160) & (a[:, :, 2] >= 200)
-    templates = _load_glyphs()
-
-    lx1, lx2 = LEFT_COL
-    sec_lines = _groups(np.where(dark[:, lx1:lx2].sum(axis=1) >= (lx2 - lx1) * 0.95)[0])
-    rows = []
-    for (_, top), (bottom, _) in zip(sec_lines, sec_lines[1:]):
-        if bottom - top < 20:
-            continue
-        title = re.sub(r"\s+", " ", _ocr_text(img, (lx1, top + 1, lx2, bottom), "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ ", 6))
-        section = next((name for pat, name in SECTION_MODELS if pat.search(title)), None)
-        if not section:
-            continue
-
-        bx1, bx2 = LABEL_COL
-        seg = not_bg[top:bottom + 1, bx1:bx2]
-        row_lines = _groups(top + np.where(seg.sum(axis=1) >= (bx2 - bx1) * 0.85)[0])
-        for (_, y1), (y2, _) in zip(row_lines, row_lines[1:]):
-            if y2 - y1 < 15:
-                continue
-            cap = _ocr_text(img, (CAP_X[0], y1 + 2, CAP_X[1], y2 - 1), "0123456789GTB", 7)
-            mask = blue[y1 + 2:y2 - 1, COLOR_X0:LABEL_COL[1]]
-            cols = mask.any(axis=0)
-            colors = []
-            for c1, c2 in _groups(np.where(cols)[0]):
-                if c2 - c1 + 1 < 13:          # 「/」等窄符號
-                    continue
-                g = mask[:, c1:c2 + 1]
-                ys = np.where(g.any(axis=1))[0]
-                name, score = _classify_color(g[ys[0]:ys[-1] + 1], templates)
-                if score >= 0.8:
-                    colors.append(name)
-                else:
-                    print(f"   ⚠️  y={y1} 無法辨識的顏色字（最佳 {name} {score:.2f}）")
-            price = _ocr_band_price(img, y1, y2)
-            if not cap.strip() and price is None:
-                continue                       # 空白分隔列
-            rows.append({"section": section, "capacity": cap.strip(),
-                         "colors": colors, "price": price, "y": (y1, y2)})
-    return rows
-
-
-def extract_prices(rows: list) -> dict:
-    """依列標籤對應到追蹤機型；標籤沒寫顏色代表四色同價"""
-    prices = {n: None for n in MODEL_NAMES}
-    for r in rows:
-        if TRACK_CAPACITY not in r["capacity"] or r["price"] is None:
-            continue
-        for c in (r["colors"] or COLORS):
-            name = f"{r['section']} 256G {c}"
-            if name in prices and prices[name] is None:
-                prices[name] = r["price"]
-    return prices
-
 
 COLOR_META = {
     "紅": {"hex": "#ef4444", "dot": "background:#ef4444"},
@@ -268,7 +124,7 @@ def find_latest_gif():
                 url  = href if href.startswith("http") else SITE_ROOT + "/" + href.lstrip("/")
                 print(f"✅ 從首頁找到報價表：{url}")
                 return url, date.today()
-            print(f"⚠️  首頁沒有報價表連結（第 {attempt} 次）")
+            print(f"⚠️  首頁沒有報價表連結（第 {attempt} 次）：{r.text[:200]!r}")
         except Exception as e:
             last_err = e
             print(f"⚠️  首頁解析失敗（第 {attempt} 次）：{e}")
@@ -293,6 +149,9 @@ def download_image(url: str) -> Image.Image:
         try:
             r = requests.get(url, headers=HEADERS, timeout=30)
             r.raise_for_status()
+            if not r.content.startswith(b"GIF8"):
+                raise RuntimeError(f"店家主機回傳的不是圖片（{r.headers.get('Content-Type')}，"
+                                   f"{len(r.content)} bytes）：{r.content[:200]!r}")
             return Image.open(io.BytesIO(r.content)).convert("RGB")
         except Exception as e:
             last_err = e
@@ -311,9 +170,8 @@ def calibrate(img: Image.Image, rows: list):
     debug = img.copy()
     draw = ImageDraw.Draw(debug)
     for r in rows:
-        y1, y2 = r["y"]
-        draw.rectangle((LABEL_COL[0], y1, PRICE_X[1], y2), outline="red", width=2)
-        print(f"   y={y1:4d}  {r['section']:18s} {r['capacity']:6s} {'/'.join(r['colors']) or '(四色)':10s} {r['price']}")
+        draw.rectangle(r["box"], outline="red", width=2)
+        print(f"   y={r['box'][1]:4d}{r['section']:18s} {r['capacity']:6s} {'/'.join(r['colors']) or '(四色)':10s} {r['price']}")
     out = BASE_DIR / "calibrate.jpg"
     debug.save(out)
     print(f"📸 已儲存 {out}")
@@ -660,6 +518,11 @@ def main():
     print("\n💰 現金價：")
     for model, price in today_prices.items():
         print(f"   {model}: {'$'+format(price, ',') if price else '⚠️  未找到'}")
+
+    unread = unread_sections(today_prices)
+    if unread:
+        raise RuntimeError(f"{'、'.join(unread)} 256G 一個價格都讀不到，報價表版面可能改了"
+                           f"（{img.size[0]}×{img.size[1]} px），今天的價格沒有更新")
 
     # 儲存
     date_str = gif_date.isoformat()
